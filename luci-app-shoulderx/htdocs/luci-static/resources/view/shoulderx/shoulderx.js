@@ -533,6 +533,10 @@ return view.extend({
 				note.textContent = _('qrencode не установлен — показываю приглашение текстом (opkg install qrencode).');
 			}
 			box.style.display = 'block';
+			// адрес приёма видно текстом: по нему легко проверить, что телефон
+			// вообще достаёт до роутера (в браузере телефона должен ответить JSON)
+			note.appendChild(E('div', { 'style': 'margin-top:6px;font-family:monospace;font-size:85%;word-break:break-all' },
+				_('Приглашение: ') + j.uri));
 			return self.waitPair();
 		}).catch(function (e) {
 			note.textContent = _('Ошибка: ') + errText(e);
