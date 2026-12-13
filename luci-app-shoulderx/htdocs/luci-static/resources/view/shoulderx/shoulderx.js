@@ -540,6 +540,31 @@ return view.extend({
 		});
 	},
 
+	// После сканирования роутер уже запустил shoulderx apply в фоне (CGI),
+	// поэтому показываем то же окно, что и при нажатии «Обновить подписку»:
+	// «скачиваю подписку / собираю конфиг» с фазами задачи.
+	applyAfterPair: function () {
+		var self = this;
+		ui.showModal(_('Подписка с телефона'), [
+			E('p', { 'class': 'spinning' }, _('Скачиваю подписку и собираю конфиг…')),
+			E('p', { 'style': 'color:#777;font-size:90%' },
+				_('Это может занять до минуты — ждём, пока узлы ответят.'))
+		]);
+		return self.waitJob().then(function (j) {
+			ui.hideModal();
+			return self.reloadForm().then(function () {
+				return self.refreshAll();
+			}).then(function () {
+				if (j && j.rc && j.rc !== 0)
+					ui.addNotification(null, E('p', {}, _('Подписка получена, но конфиг собрался с ошибкой, код ') + j.rc), 'warning');
+				else
+					ui.addTimeLimitedNotification(null, E('p', {}, _('Готово: подписка с телефона применена')), 5000, 'info');
+			});
+		}).catch(function () {
+			ui.hideModal();
+			ui.addNotification(null, E('p', {}, _('Подписка получена, но применить её не удалось — проверьте «Обновить подписку».')), 'warning');
+		});
+	},
 	waitPair: function () {
 		var self = this;
 		var note = document.getElementById('shoulderx-pair-note');
@@ -549,9 +574,7 @@ return view.extend({
 				try { j = JSON.parse(r.stdout || '{}'); } catch (e) { j = {}; }
 				if (j.state === 'done') {
 					if (note) note.textContent = _('Подписка получена: ') + (j.url || '');
-					ui.addTimeLimitedNotification(null, E('p', {}, _('Подписка передана с телефона, применяю…')), 6000, 'info');
-					window.setTimeout(function () { self.refreshService(); }, 1500);
-					return;
+					return self.applyAfterPair();
 				}
 				if (j.state === 'expired' || j.state === 'idle') {
 					if (note) note.textContent = _('QR устарел — нажмите «Показать QR» ещё раз.');
