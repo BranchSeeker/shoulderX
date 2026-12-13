@@ -533,10 +533,7 @@ return view.extend({
 				note.textContent = _('qrencode не установлен — показываю приглашение текстом (opkg install qrencode).');
 			}
 			box.style.display = 'block';
-			// адрес приёма видно текстом: по нему легко проверить, что телефон
-			// вообще достаёт до роутера (в браузере телефона должен ответить JSON)
-			note.appendChild(E('div', { 'style': 'margin-top:6px;font-family:monospace;font-size:85%;word-break:break-all' },
-				_('Приглашение: ') + j.uri));
+
 			return self.waitPair();
 		}).catch(function (e) {
 			note.textContent = _('Ошибка: ') + errText(e);
@@ -577,6 +574,8 @@ return view.extend({
 
 		s = m.section(form.NamedSection, 'settings', 'settings', _('Настройки'));
 
+		var self = this;
+
 		// Описание и ссылка на сервис: подписку выдаёт fast4g.ru, сам пакет
 		// только собирает из неё конфиг Xray.
 		var about = s.option(form.DummyValue, '_about', _('Описание'));
@@ -586,11 +585,28 @@ return view.extend({
 				E('p', { 'style': 'margin:0' }, [
 					_('Пакет собирает клиентский конфиг Xray из подписки: весь LAN уходит в туннель, белый список РФ — напрямую. Подписку выдаёт сервис '),
 					E('a', { 'href': 'https://fast4g.ru', 'target': '_blank', 'rel': 'noopener' }, 'fast4g.ru'),
-					_(': зарегистрируйтесь там, скопируйте ссылку подписки и вставьте её ниже — или передайте подписку с телефона по QR-коду в блоке «Подписка с телефона».')
+					_(': зарегистрируйтесь там и скопируйте ссылку подписки. Если подписка уже есть в приложении Fast4G на телефоне — подключите телефон к Wi-Fi этого роутера и нажмите «Показать QR», подписка переедет на роутер.')
 				])
 			]);
 		};
 
+		// Импорт с телефона: приложение Fast4G сканирует QR и присылает ссылку
+		// на LAN-адрес роутера (CGI /pair, init.d/shoulderx-pair).
+		var pairOpt = s.option(form.DummyValue, '_pair', ' ');
+		pairOpt.rawhtml = true;
+		pairOpt.cfgvalue = function () {
+			return E('div', {}, [
+				E('span', { 'style': 'margin-right:8px' }, _('Если уже есть приложение Fast4G:')),
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': ui.createHandlerFn(self, 'handlePair')
+				}, _('Показать QR')),
+				E('div', { 'id': 'shoulderx-pair-qr',
+					'style': 'display:none;background:#fff;padding:8px;border-radius:8px;margin-top:8px;width:max-content' }),
+				E('div', { 'id': 'shoulderx-pair-note', 'style': 'margin-top:6px;color:#666;font-size:90%' },
+					_('QR одноразовый и живёт 10 минут. Телефон должен быть подключён к Wi-Fi этого роутера.'))
+			]);
+		};
 		o = s.option(form.DynamicList, 'subscription_url', _('Ссылки подписки'),
 			_('Можно несколько — узлы всех активных складываются в один конфиг. Remnawave отдаёт Xray JSON только для Happ; если провайдер вернул заглушку («лимит устройств»), HWID задаётся в /etc/config/shoulderx.'));
 		o.datatype = 'url';
@@ -645,24 +661,6 @@ return view.extend({
 		var serviceNode = E('div', { 'id': 'shoulderx-service', 'class': 'cbi-section' },
 			E('em', {}, _('Проверяю автозапуск и состояние xray…')));
 
-		// Импорт подписки с телефона: приложение Fast4G сканирует QR и присылает
-		// ссылку на LAN-адрес роутера (CGI /pair, init.d/shoulderx-pair).
-		var pairQr = E('div', { 'id': 'shoulderx-pair-qr',
-			'style': 'display:none;background:#fff;padding:8px;border-radius:8px;margin-top:8px;width:max-content' });
-		var pairNote = E('div', { 'id': 'shoulderx-pair-note', 'style': 'margin-top:6px;color:#666;font-size:90%' },
-			_('QR одноразовый и живёт 10 минут. Телефон и роутер должны быть в одной Wi-Fi сети.'));
-		var pairBlock = E('details', { 'class': 'cbi-section', 'id': 'shoulderx-pair' }, [
-			E('summary', { 'style': 'cursor:pointer;font-weight:bold;padding:4px 0' },
-				_('Подписка с телефона (QR для приложения Fast4G)')),
-			E('div', { 'style': 'padding:6px 0 0' }, [
-				E('button', {
-					'class': 'cbi-button cbi-button-action',
-					'click': ui.createHandlerFn(this, 'handlePair')
-				}, _('Показать QR')),
-				pairQr,
-				pairNote
-			])
-		]);
 
 		var statusNode = E('div', { 'id': 'shoulderx-status' },
 			E('pre', { 'style': 'white-space:pre-wrap;margin:0' }, statusText(st)));
@@ -705,7 +703,6 @@ return view.extend({
 				warnNode,
 				tilesBlock,
 				serviceNode,
-				pairBlock,
 				formWrap,
 				checkActions,
 				checkNode,
