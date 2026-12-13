@@ -505,6 +505,62 @@ return view.extend({
 		});
 	},
 
+	// --- импорт подписки с телефона ------------------------------------------
+	// QR кодирует fast4g://pair?host=...&token=..., приложение Fast4G сканирует
+	// его и присылает ссылку на LAN-адрес роутера (CGI /pair).
+	handlePair: function () {
+		var self = this;
+		var box = document.getElementById('shoulderx-pair-qr');
+		var note = document.getElementById('shoulderx-pair-note');
+		if (!box || !note) return Promise.resolve();
+
+		box.style.display = 'none';
+		box.innerHTML = '';
+		box.style.wordBreak = '';
+		note.textContent = _('Готовлю QR…');
+
+		return run([ 'pair', '--json' ]).then(function (r) {
+			var j = {};
+			try { j = JSON.parse(r.stdout || '{}'); } catch (e) { j = {}; }
+			if (!j.uri) throw new Error(_('не удалось создать приглашение'));
+
+			if (j.svg) {
+				box.innerHTML = j.svg;
+				note.textContent = _('Откройте Fast4G на телефоне: Подписка → Управление устройствами → Сканировать QR. Телефон и роутер — в одной Wi-Fi сети.');
+			} else {
+				box.textContent = j.uri;
+				box.style.wordBreak = 'break-all';
+				note.textContent = _('qrencode не установлен — показываю приглашение текстом (opkg install qrencode).');
+			}
+			box.style.display = 'block';
+			return self.waitPair();
+		}).catch(function (e) {
+			note.textContent = _('Ошибка: ') + errText(e);
+		});
+	},
+
+	waitPair: function () {
+		var self = this;
+		var note = document.getElementById('shoulderx-pair-note');
+		var tick = function () {
+			return runLoose([ 'pair', '--status', '--json' ]).then(function (r) {
+				var j = {};
+				try { j = JSON.parse(r.stdout || '{}'); } catch (e) { j = {}; }
+				if (j.state === 'done') {
+					if (note) note.textContent = _('Подписка получена: ') + (j.url || '');
+					ui.addTimeLimitedNotification(null, E('p', {}, _('Подписка передана с телефона, применяю…')), 6000, 'info');
+					window.setTimeout(function () { self.refreshService(); }, 1500);
+					return;
+				}
+				if (j.state === 'expired' || j.state === 'idle') {
+					if (note) note.textContent = _('QR устарел — нажмите «Показать QR» ещё раз.');
+					return;
+				}
+				window.setTimeout(tick, 2500);
+			}).catch(function () { window.setTimeout(tick, 3000); });
+		};
+		tick();
+	},
 	render: function (data) {
 		var st = data[1] || {};
 		var nd = data[2] || {};
@@ -516,6 +572,20 @@ return view.extend({
 		this.map = m;
 
 		s = m.section(form.NamedSection, 'settings', 'settings', _('Настройки'));
+
+		// Описание и ссылка на сервис: подписку выдаёт fast4g.ru, сам пакет
+		// только собирает из неё конфиг Xray.
+		var about = s.option(form.DummyValue, '_about', _('Описание'));
+		about.rawhtml = true;
+		about.cfgvalue = function () {
+			return E('div', { 'style': 'max-width:60em' }, [
+				E('p', { 'style': 'margin:0' }, [
+					_('Пакет собирает клиентский конфиг Xray из подписки: весь LAN уходит в туннель, белый список РФ — напрямую. Подписку выдаёт сервис '),
+					E('a', { 'href': 'https://fast4g.ru', 'target': '_blank', 'rel': 'noopener' }, 'fast4g.ru'),
+					_(': зарегистрируйтесь там, скопируйте ссылку подписки и вставьте её ниже — или передайте подписку с телефона по QR-коду в блоке «Подписка с телефона».')
+				])
+			]);
+		};
 
 		o = s.option(form.DynamicList, 'subscription_url', _('Ссылки подписки'),
 			_('Можно несколько — узлы всех активных складываются в один конфиг. Remnawave отдаёт Xray JSON только для Happ; если провайдер вернул заглушку («лимит устройств»), HWID задаётся в /etc/config/shoulderx.'));
@@ -571,6 +641,25 @@ return view.extend({
 		var serviceNode = E('div', { 'id': 'shoulderx-service', 'class': 'cbi-section' },
 			E('em', {}, _('Проверяю автозапуск и состояние xray…')));
 
+		// Импорт подписки с телефона: приложение Fast4G сканирует QR и присылает
+		// ссылку на LAN-адрес роутера (CGI /pair, init.d/shoulderx-pair).
+		var pairQr = E('div', { 'id': 'shoulderx-pair-qr',
+			'style': 'display:none;background:#fff;padding:8px;border-radius:8px;margin-top:8px;width:max-content' });
+		var pairNote = E('div', { 'id': 'shoulderx-pair-note', 'style': 'margin-top:6px;color:#666;font-size:90%' },
+			_('QR одноразовый и живёт 10 минут. Телефон и роутер должны быть в одной Wi-Fi сети.'));
+		var pairBlock = E('details', { 'class': 'cbi-section', 'id': 'shoulderx-pair' }, [
+			E('summary', { 'style': 'cursor:pointer;font-weight:bold;padding:4px 0' },
+				_('Подписка с телефона (QR для приложения Fast4G)')),
+			E('div', { 'style': 'padding:6px 0 0' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'click': ui.createHandlerFn(this, 'handlePair')
+				}, _('Показать QR')),
+				pairQr,
+				pairNote
+			])
+		]);
+
 		var statusNode = E('div', { 'id': 'shoulderx-status' },
 			E('pre', { 'style': 'white-space:pre-wrap;margin:0' }, statusText(st)));
 
@@ -612,6 +701,7 @@ return view.extend({
 				warnNode,
 				tilesBlock,
 				serviceNode,
+				pairBlock,
 				formWrap,
 				checkActions,
 				checkNode,

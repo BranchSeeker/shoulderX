@@ -87,6 +87,16 @@ const GEO_TTL = 604800;
 const CHECK_TIMEOUT = 7;
 const JOB_FILE = "/tmp/shoulderx-job.json";
 
+// Импорт подписки с телефона (приложение Fast4G, схема fast4g://pair).
+// Телефон сканирует QR, видит fast4g://pair?host=<lan>:<port>&token=<t> и
+// делает POST http://<lan>:<port>/pair с {"token":...,"subscription_url":...}.
+// Принимает CGI /usr/share/shoulderx/pair/pair (uhttpd на LAN-адресе,
+// init.d/shoulderx-pair). Токен одноразовый и живёт PAIR_TTL секунд.
+const PAIR_FILE = "/tmp/shoulderx-pair.json";
+const PAIR_DONE = "/tmp/shoulderx-pair.done";
+const PAIR_TTL = 600;
+const PAIR_PORT = 8474;
+
 function out(s) {
 	print("" + s + "\n");
 }
@@ -325,6 +335,10 @@ function parse_args(argv) {
 			a.tproxy_port = int(substr(v, 14));
 		else if (substr(v, 0, 7) == "--safe=")
 			a.safe = substr(v, 7);
+		else if (substr(v, 0, 6) == "--ttl=")
+			a.ttl = int(substr(v, 6));
+		else if (v == "--status")
+			a.status = true;
 		else if (substr(v, 0, 13) == "--lte-filter=")
 			a.lte_filter = substr(v, 13);
 		else if (v == "--check")
@@ -1563,6 +1577,116 @@ function cmd_tproxy(a) {
 	return 0;
 }
 
+// --- импорт подписки с телефона (Fast4G pairing) ---------------------------
+//
+// `shoulderx pair` печатает инвайт для QR и пишет одноразовый токен;
+// `shoulderx pair --status` — состояние (waiting/done/expired) для LuCI.
+// Сам приём — CGI на LAN-адресе роутера (uhttpd из init.d/shoulderx-pair).
+function conf_get(sec, opt) {
+	let c = uci.cursor();
+	c.load("shoulderx");
+	let v = c.get("shoulderx", sec, opt);
+	return (v == null) ? "" : "" + v;
+}
+function lan_ip() {
+	let c = uci.cursor();
+	c.load("network");
+	let ip = c.get("network", "lan", "ipaddr");
+	if (ip == null || "" + ip == "")
+		return "192.168.1.1";
+	ip = "" + ip;
+	let slash = index(ip, "/");
+	if (slash >= 0)
+		ip = substr(ip, 0, slash);
+	return ip;
+}
+function pair_port() {
+	let p = int(conf_get("settings", "pair_port"));
+	return (p > 0) ? p : PAIR_PORT;
+}
+function pair_token() {
+	let t = "";
+	for (let i = 0; i < 2; i++)
+		t += replace(trim("" + fs.readfile("/proc/sys/kernel/random/uuid")), "-", "");
+	return substr(t, 0, 48);
+}
+// QR рисует qrencode (пакет из фида). Нет его — отдаём null, LuCI покажет
+// инвайт текстом: сам импорт работает и без картинки.
+function qr_svg(text) {
+	if (system("command -v qrencode >/dev/null 2>&1") != 0)
+		return null;
+	let p = fs.popen("qrencode -t SVG -o - -m 2 -s 5 '" + text + "' 2>/dev/null");
+	if (p == null)
+		return null;
+	let svg = p.read("all");
+	p.close();
+	if (svg == null || length(trim("" + svg)) == 0)
+		return null;
+	svg = "" + svg;
+	// LuCI вставляет ответ в innerHTML: XML-пролог и комментарий qrencode там
+	// лишние, оставляем только сам <svg>
+	let at = index(svg, "<svg");
+	if (at > 0)
+		svg = substr(svg, at);
+	return svg;
+}
+function pair_status(a) {
+	let st = null;
+	let raw = fs.readfile(PAIR_FILE);
+	if (raw != null) {
+		try { st = json(raw); } catch (e) { st = null; }
+	}
+	let done = fs.readfile(PAIR_DONE);
+	let state = "idle";
+	let url = "";
+	if (done != null && trim("" + done) != "") {
+		state = "done";
+		url = trim("" + done);
+	} else if (st != null) {
+		if (st.expires != null && time() > st.expires)
+			state = "expired";
+		else
+			state = "waiting";
+	}
+	if (a.json === true) {
+		let res = { state: state, url: url,
+		            expires: (st != null) ? st.expires : 0,
+		            host: (st != null) ? st.host : "",
+		            port: (st != null) ? st.port : 0 };
+		print(sprintf("%J", res) + "\n");
+	} else {
+		out(state + ((url != "") ? (": " + url) : ""));
+	}
+	return 0;
+}
+function cmd_pair(a) {
+	if (a.status === true)
+		return pair_status(a);
+
+	let token = pair_token();
+	let ip = lan_ip();
+	let port = pair_port();
+	let ttl = (a.ttl != null && a.ttl > 0) ? a.ttl : PAIR_TTL;
+	let uri = "fast4g://pair?host=" + ip + ":" + port + "&token=" + token;
+
+	let st = { token: token, host: ip, port: port, uri: uri,
+	           created: time(), expires: time() + ttl };
+	fs.writefile(PAIR_FILE, sprintf("%J", st) + "\n");
+	fs.unlink(PAIR_DONE);
+
+	let svg = qr_svg(uri);
+	if (a.json === true) {
+		let res = { uri: uri, host: ip, port: port, token: token,
+		            ttl: ttl, expires: st.expires, svg: svg };
+		print(sprintf("%J", res) + "\n");
+	} else {
+		out(uri);
+		if (svg == null)
+			out("qrencode не установлен — QR не нарисовать (opkg install qrencode)");
+	}
+	return 0;
+}
+
 let cmd = ARGV[0] || "help";
 let a = parse_args(ARGV);
 
@@ -1592,17 +1716,19 @@ if (cmd == "fetch") {
 	exit(cmd_selfupdate(a));
 } else if (cmd == "job") {
 	exit(cmd_job(a));
+} else if (cmd == "pair") {
+	exit(cmd_pair(a));
 } else if (cmd == "status") {
 	exit(cmd_status(a));
 } else if (cmd == "schedule") {
 	exit(cmd_schedule(ARGV[1] == "off"));
 } else {
-	print("usage: shoulderx <fetch|list|gen|apply|check|nodes|state|autostart|service|tproxy|geo|status|schedule>\n" +
+	print("usage: shoulderx <fetch|list|gen|apply|check|nodes|state|autostart|service|tproxy|geo|status|schedule|pair>\n" +
 	      "       [--url=..] [--file=..] [--group=proxy|ru|all]\n" +
 	      "       [--socks-port=20180] [--http-port=0] [--api-port=20190] [--tproxy-port=12345]\n" +
 	      "       [--no-geo] [--out=FILE] [--write] [--restart] [--json] [--quiet]\n" +
-	      "       [--safe=SEC] [--direct]\n" +
+	      "       [--safe=SEC] [--direct] [--ttl=SEC] [--status]\n" +
 	      "       autostart on|off, service start|stop, tproxy start|stop|status|confirm,\n" +
-	      "       geo [--direct], schedule off\n");
+	      "       geo [--direct], schedule off, pair [--json|--status]\n");
 	exit(2);
 }

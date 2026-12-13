@@ -22,6 +22,10 @@ config settings 'settings'
 	# Порт прозрачного прокси для LAN (nft tproxy -> xray). 0 — выключено.
 	option tproxy_port '12345'
 
+	# Порт приёма подписки с телефона (QR в LuCI, приложение Fast4G). Слушается
+	# только LAN-адрес роутера; 0 — выключить приём.
+	option pair_port '8474'
+
 	# Маршрутизация по geo-файлам RoscomVPN: whitelist (РФ) -> напрямую,
 	# всё остальное -> в туннель. Сами файлы едут в пакете (/usr/share/xray).
 	option geo '1'

@@ -457,7 +457,7 @@ install_xray() {	step "Xray $XRAY_VERSION"
 # --- 2.5 зависимости --------------------------------------------------------
 # Всё, что нужно shoulderx в работе: ucode с модулями, curl, сертификаты,
 # nftables + tproxy для прозрачного прокси, unzip — для архива Xray.
-RUNTIME_DEPS="ucode ucode-mod-fs ucode-mod-uci curl ca-bundle nftables kmod-nft-tproxy unzip"
+RUNTIME_DEPS="ucode ucode-mod-fs ucode-mod-uci curl ca-bundle nftables kmod-nft-tproxy unzip qrencode uhttpd"
 
 install_deps() {
 	step "Зависимости"

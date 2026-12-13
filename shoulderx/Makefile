@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=shoulderx
-PKG_VERSION:=0.7.1
+PKG_VERSION:=0.8.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -16,7 +16,7 @@ define Package/shoulderx
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Xray config generator from a subscription
-  DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci +curl +ca-bundle
+  DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci +curl +ca-bundle +uhttpd
   PKGARCH:=all
 endef
 
@@ -49,6 +49,10 @@ define Package/shoulderx/postinst
 [ -n "$${IPKG_INSTROOT}" ] || {
 	[ -f /etc/init.d/shoulderx.apk-new ] && mv -f /etc/init.d/shoulderx.apk-new /etc/init.d/shoulderx
 	/etc/init.d/shoulderx enable >/dev/null 2>&1
+	# приём подписки с телефона: CGI на LAN-адресе роутера
+	chmod 755 /usr/share/shoulderx/pair/pair >/dev/null 2>&1
+	/etc/init.d/shoulderx-pair enable >/dev/null 2>&1
+	/etc/init.d/shoulderx-pair restart >/dev/null 2>&1
 }
 exit 0
 endef
@@ -61,6 +65,8 @@ define Package/shoulderx/prerm
 [ -n "$${IPKG_INSTROOT}" ] || {
 	[ -f /etc/init.d/shoulderx.apk-new ] && mv -f /etc/init.d/shoulderx.apk-new /etc/init.d/shoulderx
 	/usr/bin/shoulderx schedule off >/dev/null 2>&1
+	/etc/init.d/shoulderx-pair stop >/dev/null 2>&1
+	/etc/init.d/shoulderx-pair disable >/dev/null 2>&1
 	/etc/init.d/shoulderx disable >/dev/null 2>&1
 }
 exit 0
@@ -78,14 +84,17 @@ define Package/shoulderx/install
 		$(1)/etc/init.d \
 		$(1)/usr/bin \
 		$(1)/usr/lib/shoulderx \
+		$(1)/usr/share/shoulderx/pair \
 		$(1)/usr/share/xray
 
 	$(INSTALL_CONF) ./files/etc/config/shoulderx $(1)/etc/config/shoulderx
 	$(INSTALL_BIN)  ./files/etc/init.d/shoulderx $(1)/etc/init.d/shoulderx
 	$(INSTALL_BIN)  ./files/usr/bin/shoulderx $(1)/usr/bin/shoulderx
 	$(INSTALL_BIN)  ./files/etc/init.d/shoulderx-xray $(1)/etc/init.d/shoulderx-xray
+	$(INSTALL_BIN)  ./files/etc/init.d/shoulderx-pair $(1)/etc/init.d/shoulderx-pair
 	$(INSTALL_DATA) ./files/usr/lib/shoulderx/*.uc $(1)/usr/lib/shoulderx/
 	$(INSTALL_BIN)  ./files/usr/lib/shoulderx/tproxy.sh $(1)/usr/lib/shoulderx/tproxy.sh
+	$(INSTALL_BIN)  ./files/usr/share/shoulderx/pair/pair $(1)/usr/share/shoulderx/pair/pair
 	$(INSTALL_DATA) ./files/usr/share/xray/geoip.dat $(1)/usr/share/xray/geoip.dat
 	$(INSTALL_DATA) ./files/usr/share/xray/geosite.dat $(1)/usr/share/xray/geosite.dat
 	echo "$(PKG_VERSION)-r$(PKG_RELEASE)" > $(1)/usr/lib/shoulderx/version
