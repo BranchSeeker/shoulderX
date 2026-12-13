@@ -30,9 +30,19 @@ reply() { # код reason тело
 len="${CONTENT_LENGTH:-0}"
 case "$len" in ""|*[!0-9]*) len=0 ;; esac
 [ "$len" -gt 4096 ] && len=4096
-[ "$len" -gt 0 ] || reply 400 "Bad Request" '{"ok":false,"error":"empty"}'
 
-body=$(dd bs=1 count="$len" 2>/dev/null)
+raw=""
+if [ "$len" -gt 0 ]; then
+	raw=$(dd bs=1 count="$len" 2>/dev/null)
+else
+	raw=$(dd bs=1024 count=4 2>/dev/null)
+fi
+
+# Приложение Fast4G (Dart) отправляет тело chunked: uhttpd тогда НЕ выставляет
+# CONTENT_LENGTH и отдаёт тело как есть, с обвязкой "<hex>CRLF<json>CRLF0CRLFCRLF".
+# Строки-размеры (чистый hex) выбрасываем, остальное склеиваем в одну строку.
+body=$(printf '%s' "$raw" | tr -d '\r' | awk 'length($0) > 0 && $0 !~ /^[0-9a-fA-F]+$/ { printf "%s", $0 }')
+[ -n "$body" ] || body=$(printf '%s' "$raw" | tr -d '\r\n')
 [ -n "$body" ] || reply 400 "Bad Request" '{"ok":false,"error":"empty"}'
 
 token=$(printf '%s' "$body" | jsonfilter -e '@.token' 2>/dev/null)
