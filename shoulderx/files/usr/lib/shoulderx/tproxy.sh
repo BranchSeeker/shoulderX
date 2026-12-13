@@ -17,12 +17,75 @@ ROUTE_TABLE="100"
 SAFE_FILE="/tmp/.shoulderx.tproxy.safe"
 FLOW_FILE="/tmp/.shoulderx.flow_offload"
 DNS_FILE="/tmp/.shoulderx.dnsmasq"
+FORCE_FILE="/tmp/.shoulderx.dnsmasq.force"
 V6_FILE="/tmp/.shoulderx.ipv6"
 # «Прокси должен быть включён»: файл переживает перезагрузку, по нему сторож
 # (watch) возвращает правила nft, которые после ребута исчезают.
 ENABLED_FILE="/etc/shoulderx/tproxy.on"
 
 nft_bin() { command -v nft >/dev/null 2>&1 && echo nft || echo ""; }
+
+# dnsmasq при старте проверяет, нет ли в сегменте второго DHCP-сервера, и если
+# нашёл — молча не поднимает DHCP:
+#   dnsmasq: found already running DHCP-server on interface 'br-lan'
+#            refusing to start, use 'option force 1' to override
+# LAN при этом остаётся без адресов: DNS работает, клиенты выглядят «без
+# интернета», а на самом роутере всё в порядке. Проверка делается только на
+# старте, поэтому достаточно один раз перезапустить dnsmasq в сегменте с чужим
+# DHCP (второй роутер, CPE оператора в bridge) — и DHCP больше не вернётся.
+# Поэтому после каждого рестарта смотрим лог и, если DHCP не встал, повторяем
+# с force 1: чужой сервер в сегменте — не повод оставить LAN без адресов.
+# Важно: force — опция секции dhcp (dhcp.lan.force), а не dhcp.@dnsmasq[0].
+dhcp_sections() {
+	uci show dhcp 2>/dev/null | sed -n 's/^dhcp\.\([^.=]*\)=dhcp$/\1/p'
+}
+
+force_on() {
+	# исходные значения сохраняем один раз, чтобы потом вернуть как было
+	if [ ! -f "$FORCE_FILE" ]; then
+		: > "$FORCE_FILE"
+		for sec in $(dhcp_sections); do
+			printf '%s=%s\n' "$sec" "$(uci -q get "dhcp.$sec.force")" >> "$FORCE_FILE"
+		done
+	fi
+	for sec in $(dhcp_sections); do
+		uci -q set "dhcp.$sec.force=1"
+	done
+	uci -q commit dhcp
+}
+
+dns_restart() {
+	mark=$(logread -e dnsmasq 2>/dev/null | wc -l | tr -d ' ')
+	[ -n "$mark" ] || mark=0
+
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	sleep 2
+
+	if logread -e dnsmasq 2>/dev/null | tail -n "+$((mark + 1))" | \
+	   grep -q 'already running DHCP-server'; then
+		force_on
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1
+		sleep 2
+		logger -t shoulderx "в сегменте второй DHCP-сервер: dnsmasq перезапущен с force, чтобы LAN не остался без адресов"
+	fi
+}
+
+# вернуть пользовательские значения force (пустое — значит опции не было)
+restore_force() {
+	[ -f "$FORCE_FILE" ] || return 0
+
+	while IFS='=' read -r sec force_val; do
+		[ -n "$sec" ] || continue
+		if [ -n "$force_val" ]; then
+			uci -q set "dhcp.$sec.force=$force_val"
+		else
+			uci -q delete "dhcp.$sec.force"
+		fi
+	done < "$FORCE_FILE"
+
+	rm -f "$FORCE_FILE"
+	uci -q commit dhcp
+}
 
 # DNS у БС отдаёт NXDOMAIN на заблокированные домены и подсовывает IPv6.
 # На время работы переключаем dnsmasq на вход Xray (через туннель).
@@ -61,7 +124,7 @@ save_dns() {
 	# LAN без IPv6: AAAA-ответы только мешают (клиент идёт в мёртвый IPv6)
 	uci set dhcp.@dnsmasq[0].filter_aaaa='1'
 	uci commit dhcp
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	dns_restart
 	return 0
 }
 
@@ -74,7 +137,7 @@ restore_dns() {
 				uci -q delete dhcp.@dnsmasq[0].server
 				uci set dhcp.@dnsmasq[0].noresolv='0'
 				uci commit dhcp
-				/etc/init.d/dnsmasq restart >/dev/null 2>&1
+				dns_restart
 				;;
 		esac
 		return
@@ -97,7 +160,8 @@ restore_dns() {
 		uci -q delete dhcp.@dnsmasq[0].filter_aaaa
 	fi
 	uci commit dhcp
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	restore_force
+	dns_restart
 	rm -f "$DNS_FILE"
 }
 
@@ -198,8 +262,14 @@ restore_flow_offload() {
 }
 
 cleanup() {
-	# сначала убираем policy routing, потом таблицу
-	while ip rule del fwmark "$FWMARK" lookup "$ROUTE_TABLE" 2>/dev/null; do :; done
+	# сначала убираем policy routing, потом таблицу.
+	# Маска обязательна: mwan3 в этом же хуке (priority mangle) доставляет свой
+	# 0x200, и итоговая метка становится 0x201. Правило с точным совпадением
+	# (fwmark 0x1) такую метку не ловит — пакет уходит в таблицу mwan3 и в
+	# локальную доставку xray не попадает. Поэтому и del, и add — с маской,
+	# плюс подчищаем правило старого формата, если оно осталось с прошлой версии.
+	while ip rule del fwmark "$FWMARK/$FWMARK" lookup "$ROUTE_TABLE" 2>/dev/null; do :; done
+	ip rule del fwmark "$FWMARK" lookup "$ROUTE_TABLE" 2>/dev/null
 	ip route del local 0.0.0.0/0 dev lo table "$ROUTE_TABLE" 2>/dev/null
 	if [ -n "$(nft_bin)" ]; then
 		nft delete table inet "$TABLE" 2>/dev/null
@@ -237,8 +307,13 @@ start() {
 	save_dns || dns_rc=1
 	save_ipv6
 
-	# policy routing: помеченные пакеты должны обрабатываться локально
-	ip rule add fwmark "$FWMARK" lookup "$ROUTE_TABLE" 2>/dev/null
+	# policy routing: помеченные пакеты должны обрабатываться локально.
+	# Метка ставится с маской 0x1/0x1: mwan3 в том же хуке (priority mangle)
+	# добавляет свой 0x200, и итог получается 0x201 — правило с точным
+	# совпадением (fwmark 0x1) такие пакеты не ловит, они уезжают в таблицу
+	# mwan3 мимо xray, и LAN остаётся без интернета.
+	ip rule del fwmark "$FWMARK" lookup "$ROUTE_TABLE" 2>/dev/null
+	ip rule add fwmark "$FWMARK/$FWMARK" lookup "$ROUTE_TABLE" 2>/dev/null
 	ip route add local 0.0.0.0/0 dev lo table "$ROUTE_TABLE" 2>/dev/null
 
 	nft -f - <<EOF
@@ -260,6 +335,12 @@ table inet $TABLE {
 		iifname != "br-lan" return
 		ip daddr { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 } return
 		ip daddr @nodes return
+		# DNS клиентов — не в tproxy, а в dnsnat (redirect на :53). Иначе
+		# пакет уже привязан к сокету xray, redirect меняет адрес на локальный
+		# (192.168.x.1:53), xray уходит в direct на собственный dnsmasq, и
+		# запрос с ответом расходятся: у клиента DNS висит, интернета нет.
+		udp dport 53 return
+		tcp dport 53 return
 		# QUIC не проксируем, но и не «вешаем»: reject заставляет браузер
 		# мгновенно перейти на TCP (с drop вкладка висит как «нет интернета»)
 		udp dport 443 reject
