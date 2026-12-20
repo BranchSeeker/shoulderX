@@ -9,7 +9,7 @@ LUCI_PKGARCH:=all
 
 PKG_MAINTAINER:=shoulderX
 PKG_LICENSE:=MIT
-PKG_VERSION:=0.8.5
+PKG_VERSION:=0.8.6
 PKG_RELEASE:=1
 
 include $(TOPDIR)/feeds/luci/luci.mk

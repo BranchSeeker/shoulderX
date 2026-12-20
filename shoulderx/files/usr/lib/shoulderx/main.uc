@@ -372,7 +372,7 @@ function load_text(a) {
 // Скачать одну подписку: массив Xray-конфигов Happ. Возвращает результат
 // с разбором ошибки (заглушка по hwid — самый частый случай) и статусом:
 //   active  — есть настоящие серверы;
-//   expired — заглушка, 404/410, expire в прошлом или grace с одним сервером;
+//   expired — заглушка, 404/410, expire в прошлом или grace с одним резервным профилем;
 //   error   — сеть/формат: статус подписки не изменился.
 function fetch_one(url, hw, ua, proxy) {
 	let r = fetchmod.download(url, { ua: ua, hwid: hw, proxy: (proxy != null) ? proxy : 0 });
@@ -450,13 +450,15 @@ function fetch_one(url, hw, ua, proxy) {
 
 	let cls = xraymod.classify_configs(list);
 	if (cls.real_configs > 0) {
-		// Fast4G на grace-период отдаёт один настоящий профиль, но срок уже
-		// истёк: через такой сервер работает только Telegram. Остальной LAN
-		// должен идти напрямую, поэтому считаем это истёкшей подпиской.
-		if (ui.expire > 0 && ui.expire <= time() && cls.real_configs <= 1) {
+		// Fast4G на grace-период отдаёт один настоящий профиль «Резерв
+		// ТЕЛЕГРАММ». При этом expire в заголовке может быть ещё в будущем,
+		// поэтому grace определяем и по имени профиля, а не только по сроку.
+		let expired_by_time = (ui.expire > 0 && ui.expire <= time());
+		let reserve_only = (cls.reserve_configs > 0 && cls.real_nodes <= 1);
+		if (cls.real_configs <= 1 && (expired_by_time || reserve_only)) {
 			res.status = "expired";
 			res.grace = true;
-			res.reason = "grace: после окончания подписки доступен один сервер (только Telegram)";
+			res.reason = "grace: доступен только один резервный сервер для Telegram";
 			res.error = "подписка истекла: доступен только grace-сервер для Telegram";
 			return res;
 		}
@@ -551,6 +553,119 @@ function fetch_subscription(s, urls, proxy) {
 	         size: (status == "active") ? file_size(SUB_CACHE) : -1,
 	         configs: length(merged) };
 }
+function result_rows(results) {
+	let rows = [];
+	if (type(results) != "array")
+		return rows;
+	for (let one in results)
+		push(rows, {
+			url: one.url, status: one.status, reason: one.reason,
+			error: one.error, expire: one.expire, grace: (one.grace === true)
+		});
+	return rows;
+}
+function subscription_message(r) {
+	if (r == null)
+		return "";
+	if (r.status == "expired") {
+		let why = (r.grace === true)
+			? "доступен только grace-сервер, через него работает только Telegram"
+			: ((r.reason != null && r.reason != "") ? r.reason : "подписка неактивна");
+		return "Подписка истекла (" + why + "). VPN отключён, интернет идёт напрямую. " +
+			"Продлите подписку — shoulderX продолжит проверять её и включит все серверы автоматически.";
+	}
+	if (r.status == "error") {
+		let why = (r.error != null && r.error != "") ? (": " + r.error) : "";
+		return "Не удалось проверить подписку" + why + ".";
+	}
+	return "";
+}
+function read_sub_state() {
+	let t = fs.readfile(SUB_STATE);
+	if (t == null || trim("" + t) == "")
+		return null;
+	try { return json(t); } catch (e) { return null; }
+}
+function write_sub_state(st) {
+	ensure_dir("/etc/shoulderx");
+	fs.writefile(SUB_STATE, sprintf("%J", st) + "\n");
+}
+function is_suspended() {
+	if (fs.stat(SUSPENDED_FILE) != null)
+		return true;
+	let st = read_sub_state();
+	return (st != null && st.suspended === true);
+}
+function xray_running() {
+	return (trim(fetchmod.cmd_out("pidof xray")) != "");
+}
+function suspend_vpn(r) {
+	let s = settings();
+	let prev = read_sub_state();
+	let was_suspended = (prev != null && prev.suspended === true);
+	let autostart_was = (was_suspended && prev.autostart_was != null)
+		? (prev.autostart_was === true)
+		: (trim(fetchmod.cmd_out("ls /etc/rc.d/S*xray 2>/dev/null")) != "");
+	let running_was = (was_suspended && prev.running_was != null)
+		? (prev.running_was === true)
+		: xray_running();
+	let message = subscription_message(r);
+	if (!s.schedule)
+		message += " Обновление по расписанию выключено — включите его, чтобы shoulderX сам проверил подписку.";
+
+	// Сначала снимаем прозрачный прокси: tproxy.sh stop удаляет nft-таблицу,
+	// ip rule, маршрут и флаг tproxy.on, возвращает dnsmasq/ipv6/offload.
+	system("/usr/lib/shoulderx/tproxy.sh stop >/dev/null 2>&1");
+	// Затем гасим xray и его автозапуск, чтобы после перезагрузки VPN не поднялся.
+	system(s.init + " stop >/dev/null 2>&1");
+	xray_wait(false);
+	system(s.init + " disable >/dev/null 2>&1");
+
+	// Не обещаем «VPN выключен», если что-то осталось: пусть сообщение будет
+	// честным, а ошибка видна в LuCI/статусе.
+	let autostart_left = (trim(fetchmod.cmd_out("ls /etc/rc.d/S*xray 2>/dev/null")) != "");
+	if (xray_running() || autostart_left ||
+	    system("/usr/lib/shoulderx/tproxy.sh status >/dev/null 2>&1") == 0)
+		message += " Внимание: не всё удалось снять (xray/маршрутизация) — проверьте вручную.";
+
+	let st = {
+		status: "expired",
+		message: message,
+		reason: (r != null && r.reason != null) ? r.reason : "",
+		grace: (r != null && r.grace === true),
+		expire: (r != null && r.expire != null) ? r.expire : 0,
+		checked: time(),
+		suspended: true,
+		suspended_at: (was_suspended && prev.suspended_at != null) ? prev.suspended_at : time(),
+		autostart_was: autostart_was,
+		running_was: running_was,
+		results: result_rows((r != null) ? r.results : [])
+	};
+	write_sub_state(st);
+	fs.writefile(SUSPENDED_FILE, message + "\n");
+	if (!was_suspended)
+		system("logger -t shoulderx 'подписка истекла: туннель остановлен, маршрутизация снята, VPN выключен'");
+	return st;
+}
+function resume_vpn() {
+	let prev = read_sub_state();
+	let was_suspended = ((prev != null && prev.suspended === true) ||
+		fs.stat(SUSPENDED_FILE) != null);
+	if (!was_suspended)
+		return false;
+
+	let s = settings();
+	if (prev != null && prev.autostart_was === true)
+		system(s.init + " enable >/dev/null 2>&1");
+	fs.unlink(SUSPENDED_FILE);
+	if (prev != null) {
+		prev.suspended = false;
+		prev.resumed_at = time();
+		write_sub_state(prev);
+	}
+	return true;
+}
+
 function cmd_fetch(a) {
 	let s = settings();
 	let urls = (type(a.url) == "array" && length(a.url) > 0) ? a.url : s.urls;
@@ -1209,119 +1324,6 @@ function read_state() {
 // рабочий VPN: туннель гасим, маршрутизацию снимаем (LAN идёт напрямую), а
 // cron продолжает проверять подписку. Как только вернутся все серверы,
 // apply снова включит xray и tproxy.
-
-function result_rows(results) {
-	let rows = [];
-	if (type(results) != "array")
-		return rows;
-	for (let one in results)
-		push(rows, {
-			url: one.url, status: one.status, reason: one.reason,
-			error: one.error, expire: one.expire, grace: (one.grace === true)
-		});
-	return rows;
-}
-function subscription_message(r) {
-	if (r == null)
-		return "";
-	if (r.status == "expired") {
-		let why = (r.grace === true)
-			? "доступен только grace-сервер, через него работает только Telegram"
-			: ((r.reason != null && r.reason != "") ? r.reason : "подписка неактивна");
-		return "Подписка истекла (" + why + "). VPN отключён, интернет идёт напрямую. " +
-			"Продлите подписку — shoulderX продолжит проверять её и включит все серверы автоматически.";
-	}
-	if (r.status == "error") {
-		let why = (r.error != null && r.error != "") ? (": " + r.error) : "";
-		return "Не удалось проверить подписку" + why + ".";
-	}
-	return "";
-}
-function read_sub_state() {
-	let t = fs.readfile(SUB_STATE);
-	if (t == null || trim("" + t) == "")
-		return null;
-	try { return json(t); } catch (e) { return null; }
-}
-function write_sub_state(st) {
-	ensure_dir("/etc/shoulderx");
-	fs.writefile(SUB_STATE, sprintf("%J", st) + "\n");
-}
-function is_suspended() {
-	if (fs.stat(SUSPENDED_FILE) != null)
-		return true;
-	let st = read_sub_state();
-	return (st != null && st.suspended === true);
-}
-function xray_running() {
-	return (trim(fetchmod.cmd_out("pidof xray")) != "");
-}
-function suspend_vpn(r) {
-	let s = settings();
-	let prev = read_sub_state();
-	let was_suspended = (prev != null && prev.suspended === true);
-	let autostart_was = (was_suspended && prev.autostart_was != null)
-		? (prev.autostart_was === true)
-		: (trim(fetchmod.cmd_out("ls /etc/rc.d/S*xray 2>/dev/null")) != "");
-	let running_was = (was_suspended && prev.running_was != null)
-		? (prev.running_was === true)
-		: xray_running();
-	let message = subscription_message(r);
-	if (!s.schedule)
-		message += " Обновление по расписанию выключено — включите его, чтобы shoulderX сам проверил подписку.";
-
-	// Сначала снимаем прозрачный прокси: tproxy.sh stop удаляет nft-таблицу,
-	// ip rule, маршрут и флаг tproxy.on, возвращает dnsmasq/ipv6/offload.
-	system("/usr/lib/shoulderx/tproxy.sh stop >/dev/null 2>&1");
-	// Затем гасим xray и его автозапуск, чтобы после перезагрузки VPN не поднялся.
-	system(s.init + " stop >/dev/null 2>&1");
-	xray_wait(false);
-	system(s.init + " disable >/dev/null 2>&1");
-
-	// Не обещаем «VPN выключен», если что-то осталось: пусть сообщение будет
-	// честным, а ошибка видна в LuCI/статусе.
-	let autostart_left = (trim(fetchmod.cmd_out("ls /etc/rc.d/S*xray 2>/dev/null")) != "");
-	if (xray_running() || autostart_left ||
-	    system("/usr/lib/shoulderx/tproxy.sh status >/dev/null 2>&1") == 0)
-		message += " Внимание: не всё удалось снять (xray/маршрутизация) — проверьте вручную.";
-
-	let st = {
-		status: "expired",
-		message: message,
-		reason: (r != null && r.reason != null) ? r.reason : "",
-		grace: (r != null && r.grace === true),
-		expire: (r != null && r.expire != null) ? r.expire : 0,
-		checked: time(),
-		suspended: true,
-		suspended_at: (was_suspended && prev.suspended_at != null) ? prev.suspended_at : time(),
-		autostart_was: autostart_was,
-		running_was: running_was,
-		results: result_rows((r != null) ? r.results : [])
-	};
-	write_sub_state(st);
-	fs.writefile(SUSPENDED_FILE, message + "\n");
-	if (!was_suspended)
-		system("logger -t shoulderx 'подписка истекла: туннель остановлен, маршрутизация снята, VPN выключен'");
-	return st;
-}
-function resume_vpn() {
-	let prev = read_sub_state();
-	let was_suspended = ((prev != null && prev.suspended === true) ||
-		fs.stat(SUSPENDED_FILE) != null);
-	if (!was_suspended)
-		return false;
-
-	let s = settings();
-	if (prev != null && prev.autostart_was === true)
-		system(s.init + " enable >/dev/null 2>&1");
-	fs.unlink(SUSPENDED_FILE);
-	if (prev != null) {
-		prev.suspended = false;
-		prev.resumed_at = time();
-		write_sub_state(prev);
-	}
-	return true;
-}
 
 // ── автообновление самого shoulderX ────────────────────────────────────────
 // Обновление качается ЧЕРЕЗ ТУННЕЛЬ (socks рядом), затем ставится локально:

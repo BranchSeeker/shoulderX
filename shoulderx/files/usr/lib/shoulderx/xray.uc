@@ -166,14 +166,21 @@ function hwid_text(s) {
 function has_expired_marker(text) {
 	return expired_text(text);
 }
+function grace_text(s) {
+	if (s == null)
+		return false;
+	// Именно одиночный grace-профиль Fast4G: «Резерв ТЕЛЕГРАММ».
+	return has(s, "резерв") && (has(s, "телеграм") || has(s, "telegram"));
+}
 
-// Сколько в ответе настоящих профилей/узлов и сколько заглушек. Один настоящий
-// профиль при уже истёкшем expire — это grace-период Fast4G: в подписке остаётся
-// один сервер, через который работает только Telegram. Такой ответ нельзя
-// считать активной подпиской (shoulderX должен погасить туннель).
+// Сколько в ответе настоящих профилей/узлов и сколько заглушек. Одиночный
+// профиль «Резерв ТЕЛЕГРАММ» — это grace-период Fast4G: в подписке остаётся
+// один сервер, через который работает только Telegram (expire при этом может
+// быть ещё в будущем). Такой ответ нельзя считать активной подпиской
+// (shoulderX должен погасить туннель).
 function classify_configs(list) {
 	let res = { configs: 0, real_configs: 0, real_nodes: 0, stub_configs: 0,
-		expired_marker: false, hwid_marker: false };
+		reserve_configs: 0, expired_marker: false, hwid_marker: false };
 	if (type(list) != "array")
 		return res;
 
@@ -216,6 +223,8 @@ function classify_configs(list) {
 		if (rn > 0) {
 			res.real_configs++;
 			res.real_nodes += rn;
+			if (grace_text(remarks))
+				res.reserve_configs++;
 		} else {
 			res.stub_configs++;
 		}
@@ -523,5 +532,6 @@ return {
 	expired_text: expired_text,
 	hwid_text: hwid_text,
 	has_expired_marker: has_expired_marker,
+	grace_text: grace_text,
 	classify_configs: classify_configs
 };
