@@ -127,6 +127,9 @@ function nodeCard(n) {
 }
 
 function nodesPanel(d) {
+	if (d && d.suspended)
+		return E('p', {}, d.message || _('Подписка истекла — серверы недоступны, VPN выключен.'));
+
 	var sections = (d && d.sections) ? d.sections : [];
 	if (sections.length === 0)
 		return E('p', {}, _('В конфиге нет узлов — нажмите «Обновить подписку».'));
@@ -147,10 +150,17 @@ function nodesPanel(d) {
 }
 
 function statusText(st) {
-	if (!st || st.updated == null)
+	if (!st || st.updated == null) {
+		if (st && (st.suspended || st.subscription_status === 'error') && st.subscription_message)
+			return st.subscription_message;
 		return _('Данных пока нет — нажмите «Обновить подписку».');
+	}
 
 	var lines = [];
+	if (st.suspended)
+		lines.push(st.subscription_message || _('Подписка истекла — VPN выключен, интернет идёт напрямую.'));
+	else if (st.subscription_status === 'error' && st.subscription_message)
+		lines.push(st.subscription_message);
 	lines.push(_('Узлов в конфиге: ') + (st.nodes || 0));
 	if (st.sections && st.sections.length) {
 		st.sections.forEach(function (s) {
@@ -164,6 +174,19 @@ function statusText(st) {
 	lines.push(_('Обновлено: ') + fmtTime(st.updated));
 	lines.push(_('Xray: ') + (st.running ? _('работает') : _('остановлен')));
 	return lines.join('\n');
+}
+
+function warnBanner(st) {
+	if (!st)
+		return null;
+	if (st.suspended)
+		return E('div', { 'class': 'alert-message warning' },
+			st.subscription_message ||
+				_('Подписка истекла — VPN выключен, интернет идёт напрямую. Продлите подписку — shoulderX продолжит проверять её автоматически.'));
+	if (st.subscription_status === 'error')
+		return E('div', { 'class': 'alert-message warning' },
+			st.subscription_message || _('Не удалось проверить подписку.'));
+	return null;
 }
 
 // Как в shoulderkop: если пользователь всё-таки нажал штатное «Сохранить и
@@ -201,19 +224,31 @@ return view.extend({
 	serviceButtons: function (st) {
 		var autoOn = !!st.autostart;
 		var running = !!st.running;
+		var suspended = !!st.suspended;
+
+		var autoBtn = E('button', {
+			'class': 'cbi-button ' + (autoOn ? 'cbi-button-negative' : 'cbi-button-positive'),
+			'click': ui.createHandlerFn(this, 'handleAutostart', !autoOn)
+		}, autoOn ? _('Выключить автозапуск') : _('Включить автозапуск'));
+		var startBtn = E('button', {
+			'class': 'cbi-button ' + (running ? 'cbi-button-negative' : 'cbi-button-positive'),
+			'click': ui.createHandlerFn(this, 'handleService', running ? 'stop' : 'start')
+		}, running ? _('Остановить') : _('Запустить'));
+		if (suspended) {
+			startBtn.disabled = true;
+			startBtn.title = st.subscription_message ||
+				_('Подписка истекла — VPN выключен, интернет идёт напрямую.');
+			if (!autoOn)
+				autoBtn.disabled = true;
+		}
 
 		return E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:8px;align-items:center' }, [
-			E('button', {
-				'class': 'cbi-button ' + (autoOn ? 'cbi-button-negative' : 'cbi-button-positive'),
-				'click': ui.createHandlerFn(this, 'handleAutostart', !autoOn)
-			}, autoOn ? _('Выключить автозапуск') : _('Включить автозапуск')),
-			E('button', {
-				'class': 'cbi-button ' + (running ? 'cbi-button-negative' : 'cbi-button-positive'),
-				'click': ui.createHandlerFn(this, 'handleService', running ? 'stop' : 'start')
-			}, running ? _('Остановить') : _('Запустить')),
+			autoBtn,
+			startBtn,
 			E('span', { 'style': 'font-size:90%;color:#666' },
 				_('автозапуск: ') + (autoOn ? _('включён') : _('выключен')) +
-				_(' · xray: ') + (running ? (_('работает') + (st.pid ? (' (pid ' + st.pid + ')') : '')) : _('остановлен')))
+				_(' · xray: ') + (running ? (_('работает') + (st.pid ? (' (pid ' + st.pid + ')') : '')) : _('остановлен')) +
+				(suspended ? _(' · подписка истекла, VPN выключен') : ''))
 		]);
 	},
 
@@ -308,7 +343,9 @@ return view.extend({
 			return self.reloadForm().then(function () {
 				return self.refreshAll();
 			}).then(function () {
-				if (j && j.rc && j.rc !== 0)
+				if (j && j.message)
+					ui.addNotification(null, E('p', {}, j.message), 'warning');
+				else if (j && j.rc && j.rc !== 0)
 					ui.addNotification(null, E('p', {}, _('Пересобрано с ошибкой, код ') + j.rc), 'warning');
 				else
 					ui.addTimeLimitedNotification(null, E('p', {}, _('Готово: конфиг пересобран')), 3000, 'info');
@@ -433,7 +470,9 @@ return view.extend({
 			return self.reloadForm().then(function () {
 				return self.refreshAll();
 			}).then(function () {
-				if (j && j.rc && j.rc !== 0)
+				if (j && j.message)
+					ui.addNotification(null, E('p', {}, j.message), 'warning');
+				else if (j && j.rc && j.rc !== 0)
 					ui.addNotification(null, E('p', {}, _('Обновлено с ошибкой, код ') + j.rc), 'warning');
 				else
 					ui.addTimeLimitedNotification(null, E('p', {}, _('Конфиг Xray пересобран')), 3000, 'info');
@@ -482,6 +521,14 @@ return view.extend({
 			try { st = JSON.parse(r.stdout || '{}'); } catch (e) {}
 			node.innerHTML = '';
 			node.appendChild(E('pre', { 'style': 'white-space:pre-wrap;margin:0' }, statusText(st)));
+
+			var warn = document.getElementById('shoulderx-warn');
+			if (warn) {
+				warn.innerHTML = '';
+				var wb = warnBanner(st);
+				if (wb)
+					warn.appendChild(wb);
+			}
 			return st;
 		});
 	},
@@ -555,7 +602,9 @@ return view.extend({
 			return self.reloadForm().then(function () {
 				return self.refreshAll();
 			}).then(function () {
-				if (j && j.rc && j.rc !== 0)
+				if (j && j.message)
+					ui.addNotification(null, E('p', {}, j.message), 'warning');
+				else if (j && j.rc && j.rc !== 0)
 					ui.addNotification(null, E('p', {}, _('Подписка получена, но конфиг собрался с ошибкой, код ') + j.rc), 'warning');
 				else
 					ui.addTimeLimitedNotification(null, E('p', {}, _('Готово: подписка с телефона применена')), 5000, 'info');
@@ -671,6 +720,9 @@ return view.extend({
 		o.depends('enable_schedule', '1');
 
 		var warnNode = E('div', { 'id': 'shoulderx-warn', 'class': 'cbi-section' });
+		var wb0 = warnBanner(st);
+		if (wb0)
+			warnNode.appendChild(wb0);
 
 		var nodesNode = E('div', { 'id': 'shoulderx-nodes' }, nodesPanel(nd));
 		var pingButton = E('div', { 'style': 'display:flex;justify-content:flex-end;margin:2px 0 4px' }, [

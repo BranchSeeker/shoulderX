@@ -8,8 +8,12 @@
 START=98
 
 start() {
-	[ -f /etc/shoulderx/sub.json ] && \
+	# Подписка истекла (grace/заглушка): конфиг из кэша не собираем и xray не
+	# поднимаем. Автозапуск xray снят при паузе; cron продолжает проверять
+	# подписку и вернёт туннель, когда она снова станет активной.
+	if [ ! -f /etc/shoulderx/suspended ] && [ -f /etc/shoulderx/sub.json ]; then
 		/usr/bin/shoulderx gen --write --quiet >/dev/null 2>&1
+	fi
 	/usr/bin/shoulderx schedule >/dev/null 2>&1
 	install_watchdog
 	resume_tproxy

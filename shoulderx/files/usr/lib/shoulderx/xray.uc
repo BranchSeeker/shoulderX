@@ -131,6 +131,97 @@ function is_stub_payload(text) {
 		return true;
 	return false;
 }
+// Признаки неактивной подписки в тексте ответа/именах профилей. Remnawave на
+// истёкшую подписку отдаёт не HTTP-ошибку, а заглушку с такими remarks.
+const EXPIRED_MARKERS = [
+	"подписка закончилась", "подписка истекла", "подписка неактивна",
+	"свяжитесь с администратором",
+	// после grace Fast4G присылает хосты «Подписка закончилась» и
+	// «Продление -> fast4g.ru»; второй тоже признак неактивной подписки
+	"продление", "продлить", "продлите",
+	"subscription expired", "subscription is expired",
+	"no active subscription", "user not found", "subscription not found"
+];
+// Заглушка «устройство не зарегистрировано» (лимит hwid) — это не истёкшая
+// подписка: туннель трогать нельзя, пользователю нужно поправить HWID.
+const HWID_MARKERS = [ "приложение не подходит", "рекомендуется happ" ];
+function expired_text(s) {
+	if (s == null)
+		return false;
+	let text = lower("" + s);
+	for (let m in EXPIRED_MARKERS)
+		if (index(text, lower(m)) >= 0)
+			return true;
+	return false;
+}
+function hwid_text(s) {
+	if (s == null)
+		return false;
+	let text = lower("" + s);
+	for (let m in HWID_MARKERS)
+		if (index(text, lower(m)) >= 0)
+			return true;
+	return false;
+}
+function has_expired_marker(text) {
+	return expired_text(text);
+}
+
+// Сколько в ответе настоящих профилей/узлов и сколько заглушек. Один настоящий
+// профиль при уже истёкшем expire — это grace-период Fast4G: в подписке остаётся
+// один сервер, через который работает только Telegram. Такой ответ нельзя
+// считать активной подпиской (shoulderX должен погасить туннель).
+function classify_configs(list) {
+	let res = { configs: 0, real_configs: 0, real_nodes: 0, stub_configs: 0,
+		expired_marker: false, hwid_marker: false };
+	if (type(list) != "array")
+		return res;
+
+	for (let cfg in list) {
+		if (type(cfg) != "object")
+			continue;
+		res.configs++;
+		let remarks = (cfg.remarks != null) ? "" + cfg.remarks : "";
+		if (expired_text(remarks)) {
+			res.expired_marker = true;
+			res.stub_configs++;
+			continue;
+		}
+		if (hwid_text(remarks)) {
+			res.hwid_marker = true;
+			res.stub_configs++;
+			continue;
+		}
+		let rn = 0;
+		let obs = cfg.outbounds;
+		if (type(obs) == "array") {
+			for (let o in obs) {
+				if (!is_proxy(o) || !outbound_ok(o))
+					continue;
+				let ot = (o.tag != null) ? "" + o.tag : "";
+				if (expired_text(ot)) {
+					res.expired_marker = true;
+					continue;
+				}
+				if (hwid_text(ot)) {
+					res.hwid_marker = true;
+					continue;
+				}
+				let ep = endpoint(o);
+				if (ep == "" || is_stub(ep))
+					continue;
+				rn++;
+			}
+		}
+		if (rn > 0) {
+			res.real_configs++;
+			res.real_nodes += rn;
+		} else {
+			res.stub_configs++;
+		}
+	}
+	return res;
+}
 function configs(text) {
 	let d;
 	try {
@@ -158,11 +249,15 @@ function nodes_from_text(text) {
 		if (type(cfg) != "object")
 			continue;
 		let group = (cfg.remarks != null) ? "" + cfg.remarks : "";
+		if (expired_text(group) || hwid_text(group))
+			continue;
 		let obs = cfg.outbounds;
 		if (type(obs) != "array")
 			continue;
 		for (let o in obs) {
 			if (!is_proxy(o))
+				continue;
+			if (expired_text(o.tag))
 				continue;
 			if (!outbound_ok(o))
 				continue;
@@ -424,5 +519,9 @@ return {
 	endpoint: endpoint,
 	is_stub: is_stub,
 	is_stub_payload: is_stub_payload,
-	matches: matches
+	matches: matches,
+	expired_text: expired_text,
+	hwid_text: hwid_text,
+	has_expired_marker: has_expired_marker,
+	classify_configs: classify_configs
 };

@@ -66,7 +66,49 @@ function local_hwid() {
 		mac = fs.readfile("/sys/class/net/wan/address");
 	return hwid(mac, "");
 }
-// download(url, opts) -> { ok, code, body, error }
+// Заголовок ответа по имени (последнее вхождение: при редиректах их несколько).
+function header_value(headers, name) {
+	let found = null;
+	name = lc("" + name);
+	for (let line in split("" + headers, "\n")) {
+		line = rtrim(line);
+		let colon = index(line, ":");
+		if (colon <= 0)
+			continue;
+		if (lc(trim(substr(line, 0, colon))) != name)
+			continue;
+		found = trim(substr(line, colon + 1));
+	}
+	return found;
+}
+
+// subscription-userinfo: upload=0; download=0; total=0; expire=1792610400
+// expire=0 — бессрочная подписка. Панели иногда отдают expire в миллисекундах.
+function userinfo(headers) {
+	let ui = { upload: 0, download: 0, total: 0, expire: 0, present: false };
+	let raw = header_value(headers, "subscription-userinfo");
+	if (raw == null || raw == "")
+		return ui;
+
+	ui.present = true;
+	for (let part in split(raw, ";")) {
+		let eq = index(part, "=");
+		if (eq <= 0)
+			continue;
+		let k = lc(trim(substr(part, 0, eq)));
+		let v = trim(substr(part, eq + 1));
+		if (k != "upload" && k != "download" && k != "total" && k != "expire")
+			continue;
+		ui[k] = int(v);
+		if (ui[k] < 0)
+			ui[k] = 0;
+	}
+	if (ui.expire > 100000000000)
+		ui.expire = int(ui.expire / 1000);
+	return ui;
+}
+
+// download(url, opts) -> { ok, code, body, error, headers, size }
 // opts: ua, hwid, timeout, proxy (порт socks на 127.0.0.1), out (файл вместо буфера)
 function download(url, opts) {
 	opts = opts || {};
@@ -79,8 +121,10 @@ function download(url, opts) {
 		prox = "-x socks5h://127.0.0.1:" + opts.proxy + " ";
 
 	let body = (opts.out != null) ? opts.out : tmpfile("sub");
+	// Заголовки нужны для subscription-userinfo (срок подписки) и 404/410.
+	let headers_file = tmpfile("hdr");
 	let maxt = (opts.timeout != null) ? opts.timeout : MAX_TIME;
-	let args = "-sS -4 -o '" + body + "' -w '%{http_code}' " +
+	let args = "-sS -4 -D '" + headers_file + "' -o '" + body + "' -w '%{http_code}' " +
 		"--connect-timeout " + CONNECT_TIMEOUT + " -m " + maxt + " " +
 		prox + "-A '" + ua + "' " + hdr + "'" + url + "'";
 	let code = cmd_out("curl " + args);
@@ -94,7 +138,10 @@ function download(url, opts) {
 			system("logger -t shoulderx 'TLS не проверялся (часы: " + now + ")'");
 		}
 	}
-	let res = { ok: false, code: code, body: "", error: "" };
+	let raw_headers = fs.readfile(headers_file);
+	fs.unlink(headers_file);
+	let res = { ok: false, code: code, body: "", error: "",
+		headers: (raw_headers == null) ? "" : raw_headers };
 	if (opts.out != null) {
 		// файл: читать в память не нужно, только проверить размер
 		let st = fs.stat(opts.out);
@@ -133,5 +180,7 @@ return {
 	hwid: hwid,
 	local_hwid: local_hwid,
 	cmd_out: cmd_out,
-	cmd_quiet: cmd_quiet
+	cmd_quiet: cmd_quiet,
+	header_value: header_value,
+	userinfo: userinfo
 };

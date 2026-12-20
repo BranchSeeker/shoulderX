@@ -21,6 +21,8 @@ let xraymod = require("xray");
 
 const SUB_CACHE = "/etc/shoulderx/sub.json";
 const STATE = "/etc/shoulderx/state.json";
+const SUB_STATE = "/etc/shoulderx/subscription.json";
+const SUSPENDED_FILE = "/etc/shoulderx/suspended";
 const CRONTAB = "/etc/crontabs/root";
 // Режим один и не настраивается: «Обход БС». Константа остаётся в status/state,
 // чтобы LuCI и старые клиенты видели знакомое поле.
@@ -368,54 +370,186 @@ function load_text(a) {
 	return { text: t, path: path };
 }
 // Скачать одну подписку: массив Xray-конфигов Happ. Возвращает результат
-// с разбором ошибки (заглушка по hwid — самый частый случай).
+// с разбором ошибки (заглушка по hwid — самый частый случай) и статусом:
+//   active  — есть настоящие серверы;
+//   expired — заглушка, 404/410, expire в прошлом или grace с одним сервером;
+//   error   — сеть/формат: статус подписки не изменился.
 function fetch_one(url, hw, ua, proxy) {
 	let r = fetchmod.download(url, { ua: ua, hwid: hw, proxy: (proxy != null) ? proxy : 0 });
-	if (!r.ok)
-		return { ok: false, url: url, error: r.error, configs: [] };
+	let ui = fetchmod.userinfo(r.headers);
+	let res = {
+		url: url, http: r.code, expire: ui.expire, userinfo: ui,
+		status: "error", reason: "", error: "", configs: [],
+		stub: false, grace: false, size: 0
+	};
 
-	// Заглушка вместо конфига: провайдер не признал устройство (лимит hwid).
-	if (xraymod.is_stub_payload(r.body))
-		return { ok: false, url: url, stub: true,
-			error: "заглушка: устройство с hwid " + hw + " не зарегистрировано " +
-			       "(укажи hwid из Happ или удали лишнее устройство у провайдера)",
-			configs: [] };
-
-	let list = xraymod.configs_from(r.body);
-	if (list == null) {
-		// бывает подписка в виде share-ссылок (vless://…), а не Xray JSON
-		let from_links = linksmod.payload(r.body);
-		if (from_links == null)
-			return { ok: false, url: url, error: "ответ не похож ни на Xray JSON, ни на ссылки vless://", configs: [] };
-		list = from_links;
+	if (!r.ok) {
+		if (r.code == "404" || r.code == "410") {
+			res.status = "expired";
+			res.reason = "HTTP " + r.code;
+			res.error = "подписка истекла (HTTP " + r.code + ")";
+		} else {
+			res.error = r.error;
+		}
+		return res;
 	}
 
-	return { ok: true, url: url, error: "", size: length(r.body), configs: list };
+	let body = r.body;
+	res.size = length(body);
+
+	// Некоторые панели помечают истёкшую подписку в Content-Disposition.
+	let cd = fetchmod.header_value(r.headers, "content-disposition");
+	if (cd != null && index(lc(cd), "expired") >= 0) {
+		res.status = "expired";
+		res.reason = "content-disposition=expired";
+		res.error = "подписка истекла";
+		return res;
+	}
+
+	let list = xraymod.configs_from(body);
+	if (list == null) {
+		// бывает подписка в виде share-ссылок (vless://…), а не Xray JSON
+		let from_links = linksmod.payload(body);
+		if (from_links != null)
+			list = from_links;
+	}
+	if (list == null) {
+		// Не JSON и не ссылки: остаётся разобрать текст ответа. Заглушка
+		// «устройство не зарегистрировано» (лимит hwid) — это не истёкшая
+		// подписка: туннель трогать нельзя, нужно поправить HWID.
+		if (xraymod.hwid_text(body)) {
+			res.stub = true;
+			res.reason = "hwid";
+			res.error = "заглушка: устройство с hwid " + hw + " не зарегистрировано " +
+				"(укажи hwid из Happ или удали лишнее устройство у провайдера)";
+			return res;
+		}
+		if (xraymod.has_expired_marker(body)) {
+			res.status = "expired";
+			res.reason = "панель сообщает, что подписка неактивна";
+			res.error = "подписка истекла или отключена";
+			return res;
+		}
+		if (xraymod.is_stub_payload(body)) {
+			res.stub = true;
+			if (ui.expire > 0 && ui.expire <= time()) {
+				res.status = "expired";
+				res.reason = "заглушка подписки";
+				res.error = "подписка истекла";
+			} else {
+				res.reason = "hwid";
+				res.error = "заглушка: устройство с hwid " + hw + " не зарегистрировано " +
+					"(укажи hwid из Happ или удали лишнее устройство у провайдера)";
+			}
+			return res;
+		}
+		res.error = "ответ не похож ни на Xray JSON, ни на ссылки vless://";
+		return res;
+	}
+	res.configs = list;
+
+	let cls = xraymod.classify_configs(list);
+	if (cls.real_configs > 0) {
+		// Fast4G на grace-период отдаёт один настоящий профиль, но срок уже
+		// истёк: через такой сервер работает только Telegram. Остальной LAN
+		// должен идти напрямую, поэтому считаем это истёкшей подпиской.
+		if (ui.expire > 0 && ui.expire <= time() && cls.real_configs <= 1) {
+			res.status = "expired";
+			res.grace = true;
+			res.reason = "grace: после окончания подписки доступен один сервер (только Telegram)";
+			res.error = "подписка истекла: доступен только grace-сервер для Telegram";
+			return res;
+		}
+		res.status = "active";
+		res.error = "";
+		return res;
+	}
+
+	if (cls.expired_marker) {
+		res.status = "expired";
+		res.stub = true;
+		res.reason = "заглушка подписки";
+		res.error = "подписка истекла или неактивна";
+		return res;
+	}
+	if (cls.hwid_marker) {
+		res.stub = true;
+		res.reason = "hwid";
+		res.error = "заглушка: устройство с hwid " + hw + " не зарегистрировано " +
+			"(укажи hwid из Happ или удали лишнее устройство у провайдера)";
+		return res;
+	}
+	if (cls.configs > 0) {
+		res.stub = true;
+		if (ui.expire > 0 && ui.expire <= time()) {
+			res.status = "expired";
+			res.reason = "заглушка подписки";
+			res.error = "подписка истекла";
+		} else {
+			res.reason = "no usable nodes";
+			res.error = "в подписке нет пригодных узлов (заглушка или битые профили)";
+		}
+		return res;
+	}
+
+	if (ui.expire > 0 && ui.expire <= time()) {
+		res.status = "expired";
+		res.reason = "срок подписки истёк (expire=" + ui.expire + ")";
+		res.error = "подписка истекла";
+		return res;
+	}
+
+	res.error = "в подписке нет узлов";
+	return res;
 }
 // Скачать все подписки из списка и склеить в один массив конфигов.
-// Кэш не затирается, если ни одна ссылка не дала конфиг.
+// Кэш не затирается, если ни одна ссылка не дала рабочий конфиг.
 function fetch_subscription(s, urls, proxy) {
 	let hw = (s.hwid != "") ? s.hwid : fetchmod.local_hwid();
 	let merged = [], results = [];
+	let active = 0, expired = 0, failed = 0;
+	let grace = false, reason = "", error = "", expire = 0;
 
 	for (let u in urls) {
 		let r = fetch_one(u, hw, s.ua, proxy);
 		push(results, r);
-		if (!r.ok)
-			continue;
-		for (let c in r.configs)
-			push(merged, c);
+		if (r.status == "active") {
+			active++;
+			for (let c in r.configs)
+				push(merged, c);
+		} else if (r.status == "expired") {
+			expired++;
+			if (r.grace === true)
+				grace = true;
+			if (reason == "")
+				reason = r.reason;
+			if (error == "")
+				error = r.error;
+		} else {
+			failed++;
+			if (error == "")
+				error = r.error;
+		}
+		if (r.expire > 0 && expire == 0)
+			expire = r.expire;
 	}
 
-	if (length(merged) == 0) {
-		let first = (length(results) > 0) ? results[0].error : "нет ссылок";
-		return { ok: false, error: first, hwid: hw, results: results };
+	let status = "error";
+	if (active > 0)
+		status = "active";
+	else if (expired > 0 && failed == 0)
+		status = "expired";
+
+	if (status == "active") {
+		ensure_dir("/etc/shoulderx");
+		fs.writefile(SUB_CACHE, sprintf("%J", merged));
 	}
 
-	ensure_dir("/etc/shoulderx");
-	fs.writefile(SUB_CACHE, sprintf("%J", merged));
-	return { ok: true, error: "", hwid: hw, results: results,
-	         size: file_size(SUB_CACHE), configs: length(merged) };
+	return { ok: (status == "active"), status: status, error: error, reason: reason,
+	         grace: grace, expire: expire, hwid: hw, results: results,
+	         active: active, expired: expired, failed: failed,
+	         size: (status == "active") ? file_size(SUB_CACHE) : -1,
+	         configs: length(merged) };
 }
 function cmd_fetch(a) {
 	let s = settings();
@@ -426,11 +560,20 @@ function cmd_fetch(a) {
 	}
 
 	let r = fetch_subscription(s, urls);
-	for (let one in r.results)
-		out((one.ok ? "[ok]  " : "[!!]  ") + one.url + " — " +
-			(one.ok ? (one.size + " байт, конфигов " + length(one.configs)) : one.error));
+	for (let one in r.results) {
+		let mark = (one.status == "active") ? "[ok]  " :
+			((one.status == "expired") ? "[--]  " : "[!!]  ");
+		out(mark + one.url + " — " +
+			((one.status == "active")
+				? (one.size + " байт, конфигов " + length(one.configs))
+				: one.error));
+	}
 
-	if (!r.ok) {
+	if (r.status == "expired") {
+		out(subscription_message(r));
+		return 1;
+	}
+	if (r.status != "active") {
 		out("ни одна подписка не дала конфиг — кэш не тронут");
 		return 1;
 	}
@@ -669,6 +812,13 @@ function cmd_geo(a) {
 }
 function cmd_gen(a) {
 	uci_commit_pending();
+	if (is_suspended()) {
+		let st = read_sub_state();
+		out((st != null && st.message != null && st.message != "")
+			? st.message
+			: "Подписка истекла — VPN выключен. Продлите подписку, shoulderX проверит её сам.");
+		return 1;
+	}
 	let s = settings();
 
 	let src = load_text(a);
@@ -913,24 +1063,93 @@ function cmd_apply(a) {
 	system("logger -t shoulderx 'apply " + join(" ", dbg) + " (lte=" + join(",", s.lte_filter) + ")'");
 
 	let urls = (type(a.url) == "array" && length(a.url) > 0) ? a.url : s.urls;
+	let resumed = false;
 	if (length(urls) > 0) {
 		// 1. подписка — напрямую (провайдер доступен без туннеля),
-		//    при неудаче пробуем через уже поднятый туннель
+		//    при сетевой ошибке пробуем через уже поднятый туннель
 		let r = fetch_subscription(s, urls);
-		if (!r.ok && (trim(fetchmod.cmd_out("pidof xray")) != "")) {
+		if (r.status == "error" && xray_running()) {
 			let r2 = fetch_subscription(s, urls, s.socks_port);
-			if (r2.ok)
+			if (r2.status != "error")
 				r = r2;
 			else if (!a.quiet)
 				out("подписка: напрямую " + r.error + "; через туннель " + r2.error);
 		}
-		if (!r.ok) {
-			out("подписки не скачались (" + r.error + ") — собираю из кэша");
-		} else if (!a.quiet) {
-			for (let one in r.results)
-				out((one.ok ? "[ok]  " : "[!!]  ") + one.url + " — " +
-					(one.ok ? (one.size + " байт") : one.error));
+
+		if (!a.quiet) {
+			for (let one in r.results) {
+				let mark = (one.status == "active") ? "[ok]  " :
+					((one.status == "expired") ? "[--]  " : "[!!]  ");
+				out(mark + one.url + " — " +
+					((one.status == "active")
+						? (one.size + " байт")
+						: one.error));
+			}
 		}
+
+		if (r.status == "expired") {
+			let st = suspend_vpn(r);
+			out(st.message);
+			if (a.worker === true)
+				job_write({ state: "done",
+					started: (job_read() != null) ? job_read().started : time(),
+					phase: "подписка истекла", rc: 0, message: st.message,
+					subscription_status: "expired", finished: time() });
+			return 0;
+		}
+
+		if (r.status == "error") {
+			if (is_suspended()) {
+				// Уже на паузе: сеть/панель недоступны — не рискуем поднимать
+				// туннель, но и не снимаем паузу. Продолжаем проверять.
+				let prev = read_sub_state();
+				let msg = subscription_message(r);
+				if (prev != null) {
+					prev.status = "error";
+					prev.message = msg;
+					prev.checked = time();
+					prev.results = result_rows(r.results);
+					write_sub_state(prev);
+				}
+				out(msg + " VPN остаётся выключенным.");
+				if (a.worker === true)
+					job_write({ state: "done",
+						started: (job_read() != null) ? job_read().started : time(),
+						phase: "ошибка проверки подписки", rc: 1, message: msg,
+						subscription_status: "error", finished: time() });
+				return 1;
+			}
+			write_sub_state({
+				status: "error", message: subscription_message(r),
+				reason: r.reason, grace: false, expire: r.expire,
+				checked: time(), suspended: false,
+				results: result_rows(r.results)
+			});
+			out("подписки не скачались (" + r.error + ") — собираю из кэша");
+		} else if (r.status == "active") {
+			// Подписка снова активна (или была активной): если стояла пауза,
+			// возвращаем автозапуск и снимаем флаг. Дальше обычный gen поднимет
+			// xray и tproxy.
+			if (is_suspended())
+				resumed = resume_vpn();
+			write_sub_state({
+				status: "active", message: "", reason: "", grace: false,
+				expire: r.expire, checked: time(), suspended: false,
+				results: result_rows(r.results)
+			});
+		}
+	} else if (is_suspended()) {
+		let st = read_sub_state();
+		let msg = (st != null && st.message != null && st.message != "")
+			? st.message
+			: "Подписка истекла — VPN выключен.";
+		out(msg);
+		if (a.worker === true)
+			job_write({ state: "done",
+				started: (job_read() != null) ? job_read().started : time(),
+				phase: "подписка истекла", rc: 0, message: msg,
+				subscription_status: "expired", finished: time() });
+		return 0;
 	}
 
 	// 2. geo-файлы — только через туннель: для этого поднимаем bootstrap
@@ -970,6 +1189,8 @@ function cmd_apply(a) {
 		job_phase("конфиг и перезапуск");
 
 	let rc = cmd_gen(g);
+	if (rc == 0 && resumed)
+		system("logger -t shoulderx 'подписка активна: туннель возвращён'");
 	if (a.worker === true)
 		job_write({ state: "done", started: (job_read() != null) ? job_read().started : time(),
 		            phase: (rc == 0) ? "готово" : "ошибка", rc: rc, finished: time() });
@@ -980,6 +1201,126 @@ function read_state() {
 	if (t == null)
 		return null;
 	return json(t);
+}
+
+// ── пауза VPN при истёкшей подписке ────────────────────────────────────────
+// Fast4G после окончания подписки выдаёт grace-период: в подписке остаётся
+// один сервер, через который работает только Telegram. Для роутера это не
+// рабочий VPN: туннель гасим, маршрутизацию снимаем (LAN идёт напрямую), а
+// cron продолжает проверять подписку. Как только вернутся все серверы,
+// apply снова включит xray и tproxy.
+
+function result_rows(results) {
+	let rows = [];
+	if (type(results) != "array")
+		return rows;
+	for (let one in results)
+		push(rows, {
+			url: one.url, status: one.status, reason: one.reason,
+			error: one.error, expire: one.expire, grace: (one.grace === true)
+		});
+	return rows;
+}
+function subscription_message(r) {
+	if (r == null)
+		return "";
+	if (r.status == "expired") {
+		let why = (r.grace === true)
+			? "доступен только grace-сервер, через него работает только Telegram"
+			: ((r.reason != null && r.reason != "") ? r.reason : "подписка неактивна");
+		return "Подписка истекла (" + why + "). VPN отключён, интернет идёт напрямую. " +
+			"Продлите подписку — shoulderX продолжит проверять её и включит все серверы автоматически.";
+	}
+	if (r.status == "error") {
+		let why = (r.error != null && r.error != "") ? (": " + r.error) : "";
+		return "Не удалось проверить подписку" + why + ".";
+	}
+	return "";
+}
+function read_sub_state() {
+	let t = fs.readfile(SUB_STATE);
+	if (t == null || trim("" + t) == "")
+		return null;
+	try { return json(t); } catch (e) { return null; }
+}
+function write_sub_state(st) {
+	ensure_dir("/etc/shoulderx");
+	fs.writefile(SUB_STATE, sprintf("%J", st) + "\n");
+}
+function is_suspended() {
+	if (fs.stat(SUSPENDED_FILE) != null)
+		return true;
+	let st = read_sub_state();
+	return (st != null && st.suspended === true);
+}
+function xray_running() {
+	return (trim(fetchmod.cmd_out("pidof xray")) != "");
+}
+function suspend_vpn(r) {
+	let s = settings();
+	let prev = read_sub_state();
+	let was_suspended = (prev != null && prev.suspended === true);
+	let autostart_was = (was_suspended && prev.autostart_was != null)
+		? (prev.autostart_was === true)
+		: (trim(fetchmod.cmd_out("ls /etc/rc.d/S*xray 2>/dev/null")) != "");
+	let running_was = (was_suspended && prev.running_was != null)
+		? (prev.running_was === true)
+		: xray_running();
+	let message = subscription_message(r);
+	if (!s.schedule)
+		message += " Обновление по расписанию выключено — включите его, чтобы shoulderX сам проверил подписку.";
+
+	// Сначала снимаем прозрачный прокси: tproxy.sh stop удаляет nft-таблицу,
+	// ip rule, маршрут и флаг tproxy.on, возвращает dnsmasq/ipv6/offload.
+	system("/usr/lib/shoulderx/tproxy.sh stop >/dev/null 2>&1");
+	// Затем гасим xray и его автозапуск, чтобы после перезагрузки VPN не поднялся.
+	system(s.init + " stop >/dev/null 2>&1");
+	xray_wait(false);
+	system(s.init + " disable >/dev/null 2>&1");
+
+	// Не обещаем «VPN выключен», если что-то осталось: пусть сообщение будет
+	// честным, а ошибка видна в LuCI/статусе.
+	let autostart_left = (trim(fetchmod.cmd_out("ls /etc/rc.d/S*xray 2>/dev/null")) != "");
+	if (xray_running() || autostart_left ||
+	    system("/usr/lib/shoulderx/tproxy.sh status >/dev/null 2>&1") == 0)
+		message += " Внимание: не всё удалось снять (xray/маршрутизация) — проверьте вручную.";
+
+	let st = {
+		status: "expired",
+		message: message,
+		reason: (r != null && r.reason != null) ? r.reason : "",
+		grace: (r != null && r.grace === true),
+		expire: (r != null && r.expire != null) ? r.expire : 0,
+		checked: time(),
+		suspended: true,
+		suspended_at: (was_suspended && prev.suspended_at != null) ? prev.suspended_at : time(),
+		autostart_was: autostart_was,
+		running_was: running_was,
+		results: result_rows((r != null) ? r.results : [])
+	};
+	write_sub_state(st);
+	fs.writefile(SUSPENDED_FILE, message + "\n");
+	if (!was_suspended)
+		system("logger -t shoulderx 'подписка истекла: туннель остановлен, маршрутизация снята, VPN выключен'");
+	return st;
+}
+function resume_vpn() {
+	let prev = read_sub_state();
+	let was_suspended = ((prev != null && prev.suspended === true) ||
+		fs.stat(SUSPENDED_FILE) != null);
+	if (!was_suspended)
+		return false;
+
+	let s = settings();
+	if (prev != null && prev.autostart_was === true)
+		system(s.init + " enable >/dev/null 2>&1");
+	fs.unlink(SUSPENDED_FILE);
+	if (prev != null) {
+		prev.suspended = false;
+		prev.resumed_at = time();
+		write_sub_state(prev);
+	}
+	return true;
 }
 
 // ── автообновление самого shoulderX ────────────────────────────────────────
@@ -1126,7 +1467,9 @@ function cmd_selfupdate(a) {
 	// конфиг пересобираем новым кодом и перезапускаем xray без сети
 	system("/usr/bin/shoulderx gen --write --quiet >/dev/null 2>&1");
 	system("/usr/bin/shoulderx schedule >/dev/null 2>&1");
-	if (a.no_restart !== true)
+	// на паузе по истёкшей подписке xray не поднимаем: gen вернул ошибку,
+	// а рестарт здесь обошёл бы запрет и запустил старый конфиг
+	if (a.no_restart !== true && !is_suspended())
 		system("/etc/init.d/xray restart >/dev/null 2>&1");
 
 	system("rm -rf " + dir);
@@ -1139,6 +1482,7 @@ function cmd_status(a) {
 
 	let s = settings();
 	let state = read_state();
+	let sub = read_sub_state();
 	let st = {
 		mode: MODE,
 		socks_port: s.socks_port,
@@ -1151,7 +1495,12 @@ function cmd_status(a) {
 		updated: (state != null) ? state.updated : null,
 		sections: (state != null) ? state.sections : [],
 		added: (state != null) ? state.added : [],
-		removed: (state != null) ? state.removed : []
+		removed: (state != null) ? state.removed : [],
+		subscription_status: (sub != null && sub.status != null) ? sub.status : "",
+		subscription_message: (sub != null && sub.message != null) ? sub.message : "",
+		subscription_checked: (sub != null) ? sub.checked : null,
+		subscription_expire: (sub != null) ? sub.expire : 0,
+		suspended: is_suspended()
 	};
 
 	let text = fs.readfile(s.out);
@@ -1182,6 +1531,12 @@ function cmd_status(a) {
 		out("секции: " + join("; ", parts));
 	}
 	out("подписка: " + ((st.cache_bytes >= 0) ? ("кэш " + st.cache_bytes + " байт") : "не скачана"));
+	if (st.suspended)
+		out(st.subscription_message != "" ? st.subscription_message
+			: "Подписка истекла — VPN выключен, интернет идёт напрямую.");
+	else if (st.subscription_status == "error")
+		out(st.subscription_message != "" ? st.subscription_message
+			: "Не удалось проверить подписку.");
 	out("конфиг: " + st.config + " (" + ((st.config_bytes >= 0) ? (st.config_bytes + " байт, узлов " + st.nodes) : "нет") + ")");
 	if (length(st.added) > 0)
 		out("добавлены в этот раз: " + join(",", st.added));
@@ -1442,6 +1797,18 @@ function ping_nodes(nodes) {
 }
 function cmd_nodes(a) {
 	let s = settings();
+	if (is_suspended()) {
+		let sub = read_sub_state();
+		let msg = (sub != null && sub.message != null && sub.message != "")
+			? sub.message
+			: "Подписка истекла — серверы недоступны, VPN выключен.";
+		if (a.json) {
+			print(sprintf("%J", { ts: time(), suspended: true, message: msg, sections: [] }) + "\n");
+			return 0;
+		}
+		out(msg);
+		return 0;
+	}
 	let st = read_state();
 	let details = (st != null && type(st.details) == "array") ? st.details : [];
 
@@ -1494,11 +1861,15 @@ function xray_autostart(init) {
 function cmd_state(a) {
 	let s = settings();
 	let pid = trim(fetchmod.cmd_out("pidof xray"));
+	let sub = read_sub_state();
 	let st = {
 		autostart: xray_autostart(s.init),
 		running: (pid != ""),
 		pid: pid,
-		init: s.init
+		init: s.init,
+		suspended: is_suspended(),
+		subscription_status: (sub != null && sub.status != null) ? sub.status : "",
+		subscription_message: (sub != null && sub.message != null) ? sub.message : ""
 	};
 
 	if (a.json) {
@@ -1508,11 +1879,22 @@ function cmd_state(a) {
 
 	out("автозапуск: " + (st.autostart ? "включён" : "выключен"));
 	out("xray: " + (st.running ? ("работает, pid " + st.pid) : "остановлен"));
+	if (st.suspended)
+		out(st.subscription_message != "" ? st.subscription_message
+			: "Подписка истекла — VPN выключен, интернет идёт напрямую.");
 	return 0;
 }
 function cmd_autostart(a) {
 	let s = settings();
 	let what = (ARGV[1] != null) ? ARGV[1] : "";
+
+	if ((what == "on" || what == "1") && is_suspended()) {
+		let sub = read_sub_state();
+		out((sub != null && sub.message != null && sub.message != "")
+			? sub.message
+			: "Подписка истекла — VPN выключен.");
+		return 1;
+	}
 
 	if (what == "on" || what == "1")
 		system(s.init + " enable >/dev/null 2>&1");
@@ -1534,6 +1916,14 @@ function cmd_autostart(a) {
 function cmd_service(a) {
 	let s = settings();
 	let what = (ARGV[1] != null) ? ARGV[1] : "";
+
+	if ((what == "start" || what == "on") && is_suspended()) {
+		let sub = read_sub_state();
+		out((sub != null && sub.message != null && sub.message != "")
+			? sub.message
+			: "Подписка истекла — VPN выключен.");
+		return 1;
+	}
 
 	if (what == "start" || what == "on") {
 		xray_ensure_enabled();
@@ -1565,6 +1955,13 @@ function cmd_tproxy(a) {
 	let sh = "/usr/lib/shoulderx/tproxy.sh";
 
 	if (what == "start") {
+		if (is_suspended()) {
+			let sub = read_sub_state();
+			out((sub != null && sub.message != null && sub.message != "")
+				? sub.message
+				: "Подписка истекла — VPN выключен.");
+			return 1;
+		}
 		let safe = (a.safe != null) ? (" --safe=" + a.safe) : "";
 		system(env + sh + " start" + safe);
 	} else if (what == "stop") {
